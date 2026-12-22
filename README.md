@@ -638,12 +638,75 @@ Traps:
 - **Release before the turn ends.** A hold lasts as long as the run's process. When the
   process ends, the hold ends with it.
 
+### 12.3 Runs and a real iPhone (`ios-phone-lane`)
+
+A coding agent's run can drive a spare iPhone on USB from Linux, with no Mac. It builds the
+app, opens it, taps, types and takes screenshots. Two parts share the work:
+
+- **`ios-phone-gate`** is a service that runs as you, outside every run's sandbox. Signing an
+  app for a real phone needs your Apple login, so the gate signs and a run never has to.
+- **`ios-phone-lane`** is what a run calls. It builds the app in the run's checkout and hands
+  the result to the gate over a Unix socket.
+
+What the gate keeps to:
+
+- **One phone.** It drives `PHONE_UDID` and never another, so your own phone can be plugged in too.
+- **One holder at a time.** A second run is told `busy: held by <run> since <time>`, exits 75
+  and carries on without the phone. The hold ends when the run lets go, when its process ends,
+  or after 30 minutes without a request (`PHONE_IDLE_MIN`).
+- **Not while you use it.** While `ios-run`, `pymobiledevice3` or an `xtool install` of yours
+  is on that phone, a run is told busy, with where it runs. It looks only when a run takes the
+  phone, so check `ios-phone-lane status` before you start a session of your own.
+- **Your apps only.** It installs an app only when its bundle id starts with `BUNDLE_PREFIX`.
+
+This guards against a run's mistake. It is not a wall: a run's sandbox may reach the phone over
+USB without the gate. So **never pair the app on this phone with a real server**, only with a
+scratch one. The phone isn't erased between holders, as the simulator is.
+
+Once, by you:
+
+1. Use a spare phone, connected as in 3.7, with no passcode and Auto-Lock set to Never.
+2. Turn on Do Not Disturb. A screenshot shows whatever is on the screen, messages included.
+3. In `~/.config/ios-run/config`, set `PHONE_UDID` (`pymobiledevice3 usbmux list`) and, for the
+   scratch server's address as the phone reaches it, `PHONE_SCRATCH="host:port"`.
+4. `./install.sh`, then `ios-phone-gate --check`.
+5. `systemctl --user daemon-reload && systemctl --user enable --now ios-phone-gate`.
+
+A run, in the app folder or a worktree of it:
+
+| Do | Command |
+|---|---|
+| Take the phone (exit 75 busy, 69 no service: carry on without it) | `ios-phone-lane take --label <run>` |
+| Build, sign, install and open the app | `ios-phone-lane run` |
+| List what is on the screen | `ios-phone-lane items` |
+| Press by label | `ios-phone-lane press "Needs you"` |
+| Tap or scroll, in a screenshot's pixels | `ios-phone-lane tap 414 900`, `ios-phone-lane drag 414 1400 414 500` |
+| Type into the focused field | `ios-phone-lane type K7Q2M9XD` |
+| Dark or light, put back on release | `ios-phone-lane look dark` |
+| Screenshot | `ios-phone-lane shot shot.png` |
+| Let it go | `ios-phone-lane release` |
+
+Traps, seen on iOS 27.2:
+- **A tap doesn't flip a switch.** It is too short. Drag across the switch.
+- **The keyboard hides what is under it.** `items` doesn't list it either. `press return` closes it.
+- **A menu's rows aren't listed.** `items` reads the screen behind a pull-down. Tap by position.
+- **A system prompt covers everything,** Control Centre too, and outlives the app that asked.
+  A person answers it.
+- **Do Not Disturb is shared.** With one Apple Account on two phones, turn off Settings, Focus,
+  "Share Across Devices" on the spare phone first, or your own phone goes quiet too.
+- **The app's keychain survives a reinstall,** so a pairing does too. A new scratch server
+  refuses the old one, and the app then asks to pair again.
+
+`tests/ios-phone-lane.test.py` tests both parts with a stubbed phone. Run it with
+`~/pymobile3-venv/bin/python3`, so the tests that need Pillow run too.
+
 ---
 
 ## 13. Uninstall
 
 ```sh
-rm -f ~/.local/bin/{ios-run,ios-run-dev,new-ios-app,ios-toolchain-upgrade}
+systemctl --user disable --now ios-phone-gate; rm -f ~/.config/systemd/user/ios-phone-gate.service
+rm -f ~/.local/bin/{ios-run,ios-run-dev,new-ios-app,ios-toolchain-upgrade,ios-sim-run,ios-sim-lane,ios-phone-lane,ios-phone-gate}
 rm -rf ~/.local/share/ios-run ~/.config/ios-run
 ```
 

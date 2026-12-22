@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""The one process that drives the runs' iPhone, for ios-phone-lane.
+
+It runs outside every coding agent's sandbox, as you, because signing an app needs your
+Apple login. A run hands it a built app over a Unix socket; the gate signs it, installs it
+and drives it, on one phone only (PHONE_UDID), for one holder at a time.
+
+  ios-phone-gate            serve (the systemd user service does this)
+  ios-phone-gate --check    say which phone it would drive, and whether it is free
+
+Settings, in ~/.config/ios-run/config:
+  PHONE_UDID        the runs' phone (required; never another one)
+  BUNDLE_PREFIX     only apps whose bundle id starts with it are installed
+  PHONE_IDLE_MIN    minutes without a request after which a hold ends (default 30)
+
+The protocol: one JSON line, then `size` bytes; the answer has the same form. A `hold`
+keeps its connection open, and the hold ends when that connection closes.
+"""
+import io
+import json
+import os
+import plistlib
+import re
+import secrets
+import shlex
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+BUSY = 75
+MAX_BODY = 1 << 30
+MAX_LINE = 1 << 16
+
+
+def settings():
+    path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ios-run", "config")
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                m = re.match(r"\s*([A-Z_]+)=(.*)$", line)
+                if m:
+                    words = shlex.split(m[2], comments=True)
+                    out[m[1]] = words[0] if words else ""
+    except FileNotFoundError:
+        pass
+    return out
+
+
+CONF = settings()
+UDID = CONF.get("PHONE_UDID", "")
+PREFIX = CONF.get("BUNDLE_PREFIX", "")
+IDLE = float(CONF.get("PHONE_IDLE_MIN") or 30) * 60
+PMD3 = os.environ.get("IOS_PHONE_PMD3") or os.path.expanduser("~/pymobile3-venv/bin/pymobiledevice3")
+XTOOL = os.environ.get("IOS_PHONE_XTOOL") or os.path.expanduser("~/.local/bin/xtool")
+AX = os.environ.get("IOS_PHONE_AX") or os.path.expanduser("~/.local/share/ios-run/tools/ios-phone-ax.py")
+SOCK = os.environ.get("IOS_PHONE_SOCK") or os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "ios-phone-gate.sock")
+PROC = os.environ.get("IOS_PHONE_PROC") or "/proc"
+
+
+class Refused(Exception):
+    def __init__(self, why, code=1):
+        super().__init__(why)
+        self.code = code
+
+
+def run(cmd, timeout=60):
+    env = dict(os.environ, PYMOBILEDEVICE3_UDID=UDID, NO_COLOR="1")
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        raise Refused(f"the phone didn't answer in {timeout} s ({os.path.basename(cmd[0])} {' '.join(cmd[1:4])})")
+    if p.returncode:
+        lines = [x for x in (p.stderr + p.stdout).splitlines() if x.strip() and "Trying again" not in x]
+        raise Refused("the phone refused: " + " / ".join(lines[-4:])[:600])
+    return p.stdout
+
+
+def dev(*args, timeout=60):
+    return run([PMD3, "developer", *args, "--userspace"], timeout)
+
+
+def hid(*args):
+    return dev("core-device", "universal-hid-service", *args)
+
+
+def other_user():
+    """Who else drives this phone now, outside the gate: "" when nobody does. A person's
+    session runs ios-run or pymobiledevice3 on it without taking a hold."""
+    parents, found = {}, []
+    for pid in os.listdir(PROC):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"{PROC}/{pid}/cmdline", "rb") as f:
+                argv = f.read().decode(errors="replace").split("\0")[:-1]
+            with open(f"{PROC}/{pid}/stat") as f:
+                parents[int(pid)] = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        names = [os.path.basename(a) for a in argv[:3]]
+        uses = (("pymobiledevice3" in names and not {"usbmux", "remote", "--help"} & set(argv))
+                or {"ios-run", "ios-run-dev"} & set(names[:2])
+                or (names[:1] == ["xtool"] and (argv[1:2] == ["install"] or argv[1:3] == ["dev", "run"])))
+        # Named for another phone: not this one's user.
+        named = re.findall(r"[0-9A-F]{8}-[0-9A-F]{16}", " ".join(argv))
+        if uses and (not named or UDID in named):
+            found.append((int(pid), " ".join(names[:2] if names[0].startswith("python") else names[:1])))
+    for pid, name in found:
+        p = pid
+        while p in parents and p != os.getpid():
+            p = parents[p]
+        if p == os.getpid():
+            continue
+        try:
+            where = os.readlink(f"{PROC}/{pid}/cwd")
+        except OSError:
+            where = "?"
+        return f"{name.split()[-1]} (pid {pid}) in {where}"
+    return ""
+
+
+class Gate:
+    def __init__(self):
+        self.lock = threading.Lock()       # the hold
+        self.phone = threading.Lock()      # one command on the phone at a time
+        self.hold = None
+
+    # --- the hold
+    def take(self, label, conn):
+        with self.lock:
+            if self.hold:
+                h = self.hold
+                raise Refused(f"busy: held by {h['label']} since {h['since']}", BUSY)
+            who = other_user()
+            if who:
+                raise Refused(f"busy: in use by {who}", BUSY)
+            self.hold = {"token": secrets.token_hex(16), "label": label[:80] or "a run", "conn": conn,
+                         "since": time.strftime("%H:%M"), "used": time.monotonic(), "bundle": "", "look": ""}
+            return self.hold
+
+    def end(self, hold):
+        """The holder let go, ended or went idle: close its app, put the look back."""
+        with self.phone:
+            for undo in ((lambda: self.close(hold["bundle"]), hold["bundle"]),
+                         (lambda: dev("core-device", "user-interface-style", hold["look"]), hold["look"])):
+                if undo[1]:
+                    try:
+                        undo[0]()
+                    except Refused as e:
+                        print(f"after {hold['label']}: {e}", flush=True)
+        with self.lock:
+            if self.hold is hold:
+                self.hold = None
+        print(f"free again ({hold['label']})", flush=True)
+
+    def close(self, bundle):
+        """By its process: pkill matches every app whose id starts the same way."""
+        pid = dev("dvt", "process-id-for-bundle-id", bundle).strip().splitlines()[-1:]
+        if pid and pid[0].isdigit() and pid[0] != "0":
+            dev("dvt", "kill", pid[0])
+
+    def held(self, token):
+        with self.lock:
+            h = self.hold
+            if not h or not secrets.compare_digest(h["token"], str(token)):
+                raise Refused("this caller doesn't hold the phone: ios-phone-lane take first")
+            h["used"] = time.monotonic()
+            return h
+
+    # --- the verbs, each (hold, args, body) -> text or bytes
+    def install(self, h, args, body):
+        with tempfile.TemporaryDirectory(prefix="ios-phone-") as d:
+            try:
+                with tarfile.open(fileobj=io.BytesIO(body)) as t:
+                    t.extractall(d, filter="data")
+            except (tarfile.TarError, OSError) as e:
+                raise Refused(f"not an app's tar: {e}")
+            apps = [x for x in os.listdir(d) if x.endswith(".app")]
+            if len(apps) != 1 or len(os.listdir(d)) != 1:
+                raise Refused("send one .app folder and nothing else")
+            app = os.path.join(d, apps[0])
+            try:
+                with open(os.path.join(app, "Info.plist"), "rb") as f:
+                    bundle = plistlib.load(f)["CFBundleIdentifier"]
+            except (OSError, KeyError, plistlib.InvalidFileException) as e:
+                raise Refused(f"the app has no readable Info.plist: {e}")
+            if not PREFIX or not bundle.startswith(PREFIX + "."):
+                raise Refused(f"{bundle} isn't one of yours (BUNDLE_PREFIX is {PREFIX or 'not set'})")
+            run([XTOOL, "install", "--udid", UDID, app], 300)
+        # xtool may prefix the id it installs: XTL-<team>.<id>.
+        ids = [i for i in json.loads(run([PMD3, "apps", "list", "--udid", UDID]))
+               if i == bundle or re.fullmatch(r"XTL-\w+\." + re.escape(bundle), i)]
+        if len(ids) != 1:
+            raise Refused(f"{bundle} is on the phone {len(ids)} times after the install")
+        h["bundle"] = ids[0]
+        return f"installed {ids[0]}"
+
+    def launch(self, h, args, body):
+        if not h["bundle"]:
+            raise Refused("nothing installed in this hold: ios-phone-lane run first")
+        env = []
+        for a in args:
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]*=[^\n]*", a):
+                raise Refused("launch takes NAME=VALUE words only")
+            env += ["--env", a]
+        dev("dvt", "launch", h["bundle"], *env)
+        return f"opened {h['bundle']}"
+
+    def shot(self, h, args, body):
+        with tempfile.TemporaryDirectory(prefix="ios-phone-") as d:
+            f = os.path.join(d, "shot.png")
+            dev("dvt", "screenshot", f)
+            with open(f, "rb") as p:
+                png = p.read()
+        if png[:8] != b"\x89PNG\r\n\x1a\n":
+            raise Refused("the phone's screenshot isn't a PNG")
+        h["size"] = struct.unpack(">II", png[16:24])
+        return png
+
+    def points(self, h, args, n):
+        """args as pixels of a screenshot, on the touch surface's 0..65535."""
+        if len(args) != n or not all(re.fullmatch(r"\d{1,5}", a) for a in args):
+            raise Refused(f"this takes {n} whole numbers, in a screenshot's pixels", 2)
+        if "size" not in h:
+            self.shot(h, [], b"")
+        out = []
+        for i, a in enumerate(args):
+            side = h["size"][i % 2]
+            if int(a) >= side:
+                raise Refused(f"{a} is off the screen ({h['size'][0]} by {h['size'][1]})", 2)
+            out.append(str(int(a) * 65535 // (side - 1)))
+        return out
+
+    def tap(self, h, args, body):
+        hid("tap", *self.points(h, args, 2))
+        return "tapped"
+
+    def drag(self, h, args, body):
+        hid("drag", *self.points(h, args, 4))
+        return "dragged"
+
+    def type(self, h, args, body):
+        if len(args) != 1 or not args[0].isascii() or not args[0].isprintable() or args[0].startswith("-"):
+            raise Refused("type takes one text of plain characters, not starting with -", 2)
+        self.ax("type", args[0])
+        return "typed"
+
+    def look(self, h, args, body):
+        if args not in (["dark"], ["light"]):
+            raise Refused("look takes dark or light", 2)
+        if not h["look"]:
+            m = re.search(r"\b(dark|light)\b", dev("core-device", "user-interface-style").lower())
+            h["look"] = m[1] if m else ""
+        dev("core-device", "user-interface-style", args[0])
+        return args[0]
+
+    def ax(self, *args):
+        return run([os.path.join(os.path.dirname(PMD3), "python3"), AX, *args], 90)
+
+    def items(self, h, args, body):
+        return self.ax("list")
+
+    def press(self, h, args, body):
+        if len(args) != 1:
+            raise Refused("press takes one label", 2)
+        at = self.ax("find", args[0]).split()
+        self.tap(h, at, b"")
+        return f"pressed {args[0]} at {at[0]} {at[1]}"
+
+    VERBS = ("install", "launch", "shot", "tap", "drag", "type", "look", "items", "press")
+
+    def serve(self, conn):
+        with conn, conn.makefile("rb") as r:
+            def answer(ok, text="", data=b"", code=0):
+                conn.sendall(json.dumps({"ok": ok, "text": text, "code": code, "size": len(data)}).encode() + b"\n" + data)
+            hold = None
+            try:
+                req = json.loads(r.readline(MAX_LINE))
+                verb, args, size = req.get("verb"), req.get("args") or [], int(req.get("size") or 0)
+                if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+                    raise Refused("args are words", 2)
+                if verb == "hold":
+                    hold = self.take(args[0] if args else "", conn)
+                    print(f"held by {hold['label']}", flush=True)
+                    answer(True, hold["token"])
+                    r.read(1)                    # until the holder's end closes
+                    return
+                if verb == "status":
+                    h = self.hold
+                    who = "" if h else other_user()
+                    answer(True, f"held by {h['label']} since {h['since']}" if h else f"in use by {who}" if who else "free")
+                    return
+                if verb not in self.VERBS:
+                    raise Refused(f"unknown verb: {verb}", 2)
+                h = self.held(req.get("token"))
+                if not 0 <= size <= MAX_BODY:
+                    raise Refused("too large", 2)
+                body = r.read(size)
+                if len(body) != size:
+                    raise Refused("the request was cut short")
+                with self.phone:
+                    self.held(req.get("token"))  # it may have ended while waiting
+                    out = getattr(self, verb)(h, args, body)
+                self.held(req.get("token"))
+                answer(True, *(("", out) if isinstance(out, bytes) else (out,)))
+            except Refused as e:
+                answer(False, str(e), code=e.code)
+            except (ValueError, AttributeError) as e:
+                answer(False, f"not a request: {e}", code=2)
+            except OSError:
+                pass                             # the caller went away
+            finally:
+                if hold:
+                    self.end(hold)
+
+    def idle(self):
+        while True:
+            time.sleep(min(30, IDLE / 4))
+            with self.lock:
+                h = self.hold
+                late = h and not self.phone.locked() and time.monotonic() - h["used"] > IDLE
+            if late:
+                print(f"{h['label']} left the phone idle: its hold ends", flush=True)
+                try:
+                    h["conn"].shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+def main():
+    if not re.fullmatch(r"[0-9A-Fa-f-]{25,40}", UDID):
+        sys.exit("ios-phone-gate: set PHONE_UDID, the runs' phone, in ~/.config/ios-run/config")
+    if sys.argv[1:] == ["--check"]:
+        print(f"drives {UDID}; {('in use by ' + other_user()) if other_user() else 'nobody else is using it'}")
+        return
+    if sys.argv[1:]:
+        sys.exit(__doc__)
+    if os.path.exists(SOCK):
+        with socket.socket(socket.AF_UNIX) as s:
+            if s.connect_ex(SOCK) == 0:
+                sys.exit(f"ios-phone-gate: one is serving at {SOCK} already")
+        os.unlink(SOCK)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    os.umask(0o177)
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(SOCK)
+    os.umask(0o077)
+    srv.listen(16)
+    gate = Gate()
+    threading.Thread(target=gate.idle, daemon=True).start()
+    print(f"serving {UDID} at {SOCK}", flush=True)
+    try:
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=gate.serve, args=(conn,), daemon=True).start()
+    finally:
+        os.unlink(SOCK)
+
+
+if __name__ == "__main__":
+    main()

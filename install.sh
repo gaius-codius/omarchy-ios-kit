@@ -87,7 +87,7 @@ echo "   saved"
 # --- 3. The kit's own files -------------------------------------------------
 say "Installing the tools to $BIN and $SHARE"
 mkdir -p "$BIN" "$SHARE"
-for f in ios-run new-ios-app ios-toolchain-upgrade ios-sim-run ios-sim-lane; do
+for f in ios-run new-ios-app ios-toolchain-upgrade ios-sim-run ios-sim-lane ios-phone-lane ios-phone-gate; do
   install -m 755 "$KIT/bin/$f" "$BIN/$f"
 done
 ln -sfn ios-run "$BIN/ios-run-dev"
@@ -101,7 +101,9 @@ done
 mkdir -p "$SHARE/docs"
 install -m 644 "$KIT/README.md" "$SHARE/docs/README.md"
 install -m 644 "$KIT/docs/HOW-IT-WORKS.md" "$SHARE/docs/HOW-IT-WORKS.md"
-echo "   ios-run, ios-run-dev, new-ios-app, ios-toolchain-upgrade, ios-sim-run, ios-sim-lane; hot reload, templates, docs"
+# The runs' phone service (README 12.3): installed, not started; it needs PHONE_UDID first.
+install -D -m 644 "$KIT/extras/ios-phone-gate.service" "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/ios-phone-gate.service"
+echo "   ios-run, ios-run-dev, new-ios-app, ios-toolchain-upgrade, ios-sim-run, ios-sim-lane, ios-phone-lane, ios-phone-gate; hot reload, templates, docs"
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "   note: add $BIN to your PATH" ;; esac
 
 # --- 4. Optional: system fixes (sudo) --------------------------------------

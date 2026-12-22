@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Drive the runs' iPhone from a coding agent's run, through ios-phone-gate.
+
+  ios-phone-lane take [--label NAME]   take the phone (exit 75 and "busy: ..." when someone
+                                       has it: carry on without it)
+  ios-phone-lane run [APP DIR]         build with xtool, sign, install and open the app
+  ios-phone-lane install APP           sign and install a built .app, without opening it
+  ios-phone-lane launch [NAME=VALUE]   open the installed app again, with these variables
+  ios-phone-lane items                 what is on the screen, one label a line
+  ios-phone-lane press LABEL           press the element with that label
+  ios-phone-lane tap X Y               tap, in a screenshot's pixels
+  ios-phone-lane drag X1 Y1 X2 Y2      drag (scroll), in a screenshot's pixels
+  ios-phone-lane type TEXT             type into the focused field
+  ios-phone-lane look dark|light       the phone's appearance, put back on release
+  ios-phone-lane shot FILE             save a screenshot
+  ios-phone-lane address               the scratch server's address as the phone reaches it
+  ios-phone-lane release               let the phone go (also when the run's process ends)
+  ios-phone-lane status                say who has the phone
+
+Exit status: 0 done, 1 failed, 2 usage, 75 busy, 69 no phone service on this machine.
+"""
+import io
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+SOCK = os.environ.get("IOS_PHONE_SOCK") or os.path.join(RUNTIME, "ios-phone-gate.sock")
+# Each run has its own hold: runs share the runtime folder.
+RUN = re.sub(r"[^A-Za-z0-9._-]", "_", os.environ.get("CSP_RUN") or os.environ.get("INVOCATION_ID") or str(os.getuid()))
+STATE = os.environ.get("IOS_PHONE_LANE_DIR") or os.path.join(RUNTIME, f"ios-phone-lane-{RUN}")
+BUSY, NO_SERVICE = 75, 69
+
+
+def die(why, code=1):
+    print(f"ios-phone-lane: {why}", file=sys.stderr)
+    sys.exit(code)
+
+
+def dial():
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(SOCK)
+    except OSError as e:
+        die(f"no phone service at {SOCK} ({e.strerror}); carry on without the phone", NO_SERVICE)
+    return s
+
+
+def ask(s, verb, args=(), body=b"", token=""):
+    s.sendall(json.dumps({"verb": verb, "args": list(args), "token": token, "size": len(body)}).encode() + b"\n")
+    try:
+        s.sendall(body)
+    except BrokenPipeError:
+        pass                                     # refused before the body: the answer says why
+    r = s.makefile("rb")
+    line = r.readline()
+    if not line:
+        die("the phone service ended without an answer")
+    a = json.loads(line)
+    return a, r.read(a["size"])
+
+
+def call(verb, args=(), body=b""):
+    try:
+        with open(f"{STATE}/token") as f:
+            token = f.read()
+    except FileNotFoundError:
+        die("this run doesn't hold the phone: ios-phone-lane take first")
+    with dial() as s:
+        a, data = ask(s, verb, args, body, token)
+    if not a["ok"]:
+        die(a["text"], a["code"] or 1)
+    return data or a["text"]
+
+
+def take(args):
+    label = "a run"
+    if args[:1] == ["--label"] and len(args) == 2:
+        label = args[1]
+    elif args:
+        die("usage: ios-phone-lane take [--label NAME]", 2)
+    s = dial()
+    a, _ = ask(s, "hold", [label])
+    if not a["ok"]:
+        if a["code"] == BUSY:
+            print(f"{a['text']}; carry on without the phone", file=sys.stderr)
+            sys.exit(BUSY)
+        die(a["text"], a["code"] or 1)
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    # The hold is a process of its own that keeps the connection open: it ends with the
+    # run's unit, by release, or when the service closes the connection.
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        s.recv(1)
+        os._exit(0)
+    for name, text in (("token", a["text"]), ("pid", str(pid))):
+        with open(os.open(f"{STATE}/{name}", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(text)
+    print("holding the runs' iPhone")
+
+
+def release():
+    try:
+        with open(f"{STATE}/pid") as f:
+            pid = int(f.read())
+        with open(f"/proc/{pid}/cmdline") as f:
+            ours = "ios-phone-lane" in f.read()
+        if ours:
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    for name in ("token", "pid"):
+        try:
+            os.unlink(f"{STATE}/{name}")
+        except FileNotFoundError:
+            pass
+    print("let the runs' iPhone go")
+
+
+def install(app):
+    app = os.path.abspath(app)
+    if not (app.endswith(".app") and os.path.isfile(f"{app}/Info.plist")):
+        die(f"not a built app: {app}")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        t.add(app, os.path.basename(app))
+    print(call("install", [], buf.getvalue()))
+
+
+def run(folder):
+    if not os.path.isfile(f"{folder}/xtool.yml"):
+        die(f"not an xtool app: {folder}")
+    if not os.path.exists(f"{STATE}/token"):
+        die("this run doesn't hold the phone: ios-phone-lane take first")
+    began = time.time()
+    if subprocess.run(["xtool", "dev", "build"], cwd=folder).returncode:
+        die("the build failed")
+    apps = [f"{folder}/xtool/{a}" for a in os.listdir(f"{folder}/xtool") if a.endswith(".app")]
+    if len(apps) != 1 or os.stat(f"{apps[0]}/Info.plist").st_ctime < began - 1:
+        die(f"the build left no single new .app in {folder}/xtool")
+    install(apps[0])
+    print(call("launch"))
+
+
+def address():
+    path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ios-run", "config")
+    with open(path) as f:
+        for line in f:
+            if line.startswith("PHONE_SCRATCH="):
+                return print(shlex.split(line.split("=", 1)[1])[0])
+    die(f"set PHONE_SCRATCH, the scratch server's address as the phone reaches it, in {path}")
+
+
+def main():
+    cmd, args = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
+    takes = {"items": 0, "press": 1, "tap": 2, "drag": 4, "type": 1, "look": 1, "shot": 1, "install": 1,
+             "address": 0, "release": 0, "status": 0}
+    if cmd in ("", "-h", "--help"):
+        print(__doc__)
+        sys.exit(0 if cmd else 2)
+    if cmd in takes and len(args) != takes[cmd]:
+        die(f"{cmd} takes {takes[cmd]} words (see --help)", 2)
+    if cmd == "take":
+        take(args)
+    elif cmd == "release":
+        release()
+    elif cmd == "status":
+        with dial() as s:
+            print(ask(s, "status")[0]["text"])
+    elif cmd == "address":
+        address()
+    elif cmd == "install":
+        install(args[0])
+    elif cmd == "run":
+        if len(args) > 1:
+            die("run takes one app folder", 2)
+        run(os.path.abspath(args[0] if args else "."))
+    elif cmd == "shot":
+        png = call("shot")
+        with open(args[0] + ".part", "wb") as f:
+            f.write(png)
+        os.replace(args[0] + ".part", args[0])
+        print(args[0])
+    elif cmd in ("items", "press", "tap", "drag", "type", "look", "launch"):
+        print(call(cmd, args))
+    else:
+        die(f"unknown command: {cmd} (see --help)", 2)
+
+
+if __name__ == "__main__":
+    main()

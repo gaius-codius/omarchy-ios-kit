@@ -71,12 +71,38 @@ async def type_text(text):
     from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
     async with UserspaceRsdTunnel(serial=os.environ["PYMOBILEDEVICE3_UDID"]) as rsd, touch_session(rsd) as hid:
         keyboard = await hid.create_keyboard_service()
+        await asyncio.sleep(0.5)             # iOS drops keys while it takes the keyboard in
         for ch in text:
             usage, shift = ASCII_TO_HID[ch]
             held = (KEY_LEFT_SHIFT,) if shift else ()
             for keys in (*([held] if shift else []), (*held, usage), *([held] if shift else []), ()):
                 await hid.send_keyboard(keyboard, keys)
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(0.04)
+        await asyncio.sleep(0.5)             # and the last ones when it goes at once
+    await asyncio.sleep(1)                   # the on-screen keyboard comes back
+
+
+async def walk(audit, want):
+    """The labels on the screen, and the place of the one wanted: None when it isn't there,
+    "" when it is and showed no place."""
+    seen = []
+    await audit.set_show_visuals(want is not None)
+    try:
+        async for e in audit.iter_elements():
+            seen.append(label(e))
+            if want is not None and matches(want, seen[-1]):
+                await asyncio.sleep(0.5)         # a scroll to it settles
+                lit = await picture()
+                await audit.set_show_visuals(False)
+                await asyncio.sleep(0.3)
+                box = highlighted(await picture(), lit)
+                return seen, f"{(box[0] + box[2]) // 2} {(box[1] + box[3]) // 2}" if box else ""
+    except TimeoutError:
+        pass
+    finally:
+        await audit.set_show_visuals(False)
+        await asyncio.sleep(0.1)
+    return seen, None
 
 
 async def main():
@@ -88,31 +114,22 @@ async def main():
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.accessibilityaudit import AccessibilityAudit
     lockdown = await create_using_usbmux(serial=os.environ["PYMOBILEDEVICE3_UDID"])
-    seen = []
-    async with AccessibilityAudit(lockdown) as audit:
-        await audit.set_show_visuals(want is not None)
-        try:
-            async for e in audit.iter_elements():
-                seen.append(label(e))
-                if want is None:
-                    print(seen[-1], flush=True)
-                elif matches(want, seen[-1]):
-                    await asyncio.sleep(0.5)         # a scroll to it settles
-                    lit = await picture()
-                    await audit.set_show_visuals(False)
-                    await asyncio.sleep(0.3)
-                    box = highlighted(await picture(), lit)
-                    if not box:
-                        sys.exit(f"{seen[-1]!r} is there, but the phone showed no place for it")
-                    print((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
-                    return
-        except TimeoutError:
-            if not seen:
-                sys.exit("the phone lists nothing on its screen")
-        finally:
-            await audit.set_show_visuals(False)
-            await asyncio.sleep(0.1)
-    if want is not None:
+    # A sheet that is still sliding in, or a list being filled, is read again.
+    for _ in range(3):
+        async with AccessibilityAudit(lockdown) as audit:
+            seen, at = await walk(audit, want)
+        if at or (want is None and seen):
+            break
+        await asyncio.sleep(1)
+    if not seen:
+        sys.exit("the phone lists nothing on its screen")
+    if want is None:
+        print("\n".join(seen))
+    elif at:
+        print(at)
+    elif at == "":
+        sys.exit(f"{want!r} is there, but the phone showed no place for it")
+    else:
         sys.exit(f"nothing labelled {want!r} on the screen; it has: {'; '.join(x for x in seen if x)}"[:1500])
 
 

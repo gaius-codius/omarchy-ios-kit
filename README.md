@@ -689,6 +689,7 @@ A run, in the app folder or a worktree of it:
 Traps, seen on iOS 27.2:
 - **A tap doesn't flip a switch.** It is too short. Drag across the switch.
 - **The keyboard hides what is under it.** `items` doesn't list it either. `press return` closes it.
+- **`items` scrolls the screen** to reach what it lists. Take the screenshot first.
 - **A menu's rows aren't listed.** `items` reads the screen behind a pull-down. Tap by position.
 - **A system prompt covers everything,** Control Centre too, and outlives the app that asked.
   A person answers it.

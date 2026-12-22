@@ -4,11 +4,12 @@
 # time; the device is erased when it is taken and when it is let go, so it never holds the
 # developer's pairing.
 #
-#   ios-sim-lane take [--label NAME] [--forward PORT]
+#   ios-sim-lane take [--label NAME] [--forward PORT] [--local PORT]
 #                         take the simulator (exit 75 and "busy: ..." when another run
 #                         holds it: carry on without it). Forwards the Mac's
 #                         127.0.0.1:PORT (default 18443) to this machine's, where
-#                         `csp scratch` answers.
+#                         `csp scratch` answers; --local sends it to another port here
+#                         (the Mac's key may allow 18443 only).
 #   ios-sim-lane run [APP DIR]   copy, build, install and open the app (default .)
 #   ios-sim-lane trust CA.pem    trust the scratch csp's authority on the simulator
 #   ios-sim-lane type TEXT       type TEXT one character at a time (AXe drops fast keys)
@@ -116,15 +117,18 @@ axe_call() {
 }
 
 take() {
-    local label="a run" port=18443 waited=0 line
+    local label="a run" port=18443 local_port="" waited=0 line
     while [ $# -gt 0 ]; do
         case $1 in
             --label) label=$2; shift 2 ;;
             --forward) port=$2; shift 2 ;;
+            --local) local_port=$2; shift 2 ;;
             *) die "unknown option: $1" 2 ;;
         esac
     done
     case $port in "" | *[!0-9]*) die "--forward takes a port" 2 ;; esac
+    [ -n "$local_port" ] || local_port=$port
+    case $local_port in *[!0-9]*) die "--local takes a port" 2 ;; esac
     if holding; then echo "this run holds the simulator already"; return 0; fi
     rm -f "$STATE/hold.out" "$STATE/token" "$STATE/cm"
     # The hold is the ssh, leading a process group of its own: release stops the group,
@@ -139,11 +143,11 @@ take() {
     while :; do
         if line=$(grep -m1 '^token ' "$STATE/hold.out" 2>/dev/null); then
             printf '%s\n' "${line#token }" >"$STATE/token"
-            if ! "$SSH" -F "$CFG" -O forward -R "127.0.0.1:$port:127.0.0.1:$port" simmac 2>"$STATE/forward.err"; then
+            if ! "$SSH" -F "$CFG" -O forward -R "127.0.0.1:$port:127.0.0.1:$local_port" simmac 2>"$STATE/forward.err"; then
                 release_quiet
                 die "the Mac's 127.0.0.1:$port couldn't be forwarded back: $(tr '\n' ' ' <"$STATE/forward.err")"
             fi
-            echo "holding the runs' simulator ($(sed -n 's/^udid //p' "$STATE/hold.out")); the Mac's 127.0.0.1:$port reaches this machine's"
+            echo "holding the runs' simulator ($(sed -n 's/^udid //p' "$STATE/hold.out")); the Mac's 127.0.0.1:$port reaches this machine's 127.0.0.1:$local_port"
             return 0
         fi
         if line=$(grep -m1 '^busy: ' "$STATE/hold.out" 2>/dev/null); then

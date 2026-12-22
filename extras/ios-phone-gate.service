@@ -1,0 +1,11 @@
+# Drives the runs' iPhone for ios-phone-lane (README 12.3).
+[Unit]
+Description=The runs' iPhone, one holder at a time
+
+[Service]
+ExecStart=%h/.local/bin/ios-phone-gate
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

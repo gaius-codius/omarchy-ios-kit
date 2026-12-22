@@ -74,6 +74,9 @@ setting APPS_DIR "Folder for your iOS apps" "${APPS_DIR:-$HOME/Projects/ios}"
 setting APPLE_DEV_REPO "Where omarchy-apple-dev is cloned" "${APPLE_DEV_REPO:-$HOME/Tools/omarchy-apple-dev}"
 setting XCODE_DIR "Where you keep Xcode .xip downloads (only used in upgrade hints)" "${XCODE_DIR:-$HOME/Downloads}"
 mkdir -p "$CONFIG_DIR"
+# Everything else in the file stays: the Mac, the runs' iPhone, your own lines.
+others=""
+[ -f "$CONFIG" ] && others=$(grep -vE '^(BUNDLE_PREFIX|APPS_DIR|APPLE_DEV_REPO|XCODE_DIR)=|^# omarchy-ios-kit settings' "$CONFIG" || true)
 cat >"$CONFIG" <<EOF
 # omarchy-ios-kit settings (written by install.sh; edit freely).
 BUNDLE_PREFIX="$BUNDLE_PREFIX"
@@ -81,6 +84,7 @@ APPS_DIR="$APPS_DIR"
 APPLE_DEV_REPO="$APPLE_DEV_REPO"
 XCODE_DIR="$XCODE_DIR"
 EOF
+[ -z "$others" ] || printf '%s\n' "$others" >>"$CONFIG"
 echo "   saved"
 [ -d "$APPLE_DEV_REPO" ] || echo "   note: $APPLE_DEV_REPO doesn't exist (yet)"
 

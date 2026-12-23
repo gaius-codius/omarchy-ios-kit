@@ -5,6 +5,7 @@
   ios-phone-ax.py find LABEL     "X Y", the middle of the element with that label, in a
                                  screenshot's pixels; the phone scrolls to it if it must
   ios-phone-ax.py type TEXT      type TEXT into the focused field
+  ios-phone-ax.py ready          fail, with why, unless the phone takes touches now
 
 ios-phone-gate runs it with pymobiledevice3's own Python; PYMOBILEDEVICE3_UDID names the
 phone. The inspector gives no position and its "activate" does nothing in an app xtool
@@ -82,6 +83,18 @@ async def type_text(text):
     await asyncio.sleep(1)                   # the on-screen keyboard comes back
 
 
+async def ready():
+    """Open what a touch needs, and touch nothing. iOS refuses it while an app has a call or
+    the microphone open."""
+    from pymobiledevice3.remote.core_device.hid_service import touch_session
+    from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
+    try:
+        async with UserspaceRsdTunnel(serial=os.environ["PYMOBILEDEVICE3_UDID"]) as rsd, touch_session(rsd):
+            pass
+    except Exception as e:
+        sys.exit(f"{type(e).__name__}: {e}")
+
+
 async def walk(audit, want):
     """The labels on the screen, and the place of the one wanted: None when it isn't there,
     "" when it is and showed no place."""
@@ -108,6 +121,8 @@ async def walk(audit, want):
 async def main():
     if sys.argv[1:2] == ["type"] and len(sys.argv) == 3:
         return await type_text(sys.argv[2])
+    if sys.argv[1:] == ["ready"]:
+        return await ready()
     want = sys.argv[2] if sys.argv[1:2] == ["find"] and len(sys.argv) == 3 else None
     if want is None and sys.argv[1:] != ["list"]:
         sys.exit(__doc__)

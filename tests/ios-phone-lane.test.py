@@ -21,6 +21,8 @@ with open(os.environ["LOG"], "a") as f:
     print(os.path.basename(sys.argv[0]), *a, file=f)
 if os.path.exists(os.environ["LOG"] + ".fail"):
     sys.exit("Device is not connected")
+if a[:2] == ["ax.py", "ready"] and os.path.exists(os.environ["LOG"] + ".call"):
+    sys.exit("CoreDeviceError: A phone or VoIP call is currently in progress on the device. (code 9022)")
 if a[:2] == ["apps", "list"]:
     print('{"XTL-90AB.com.me.App": {}, "com.other.App": {}}')
 if a[:2] == ["ax.py", "find"]:
@@ -135,6 +137,21 @@ class Lane(unittest.TestCase):
         shutil.rmtree(self.t / "proc/4242")
         self.take()
 
+    def test_busy_while_an_app_has_the_microphone(self):
+        call = pathlib.Path(str(self.log) + ".call")
+        call.touch()
+        self.serve()
+        self.assertIn("busy: an app on the phone has a call or the microphone open", self.lane("status"))
+        self.assertIn("busy: an app on the phone has a call or the microphone open", self.lane("take", code=75))
+        call.unlink()
+        self.assertEqual(self.lane("status"), "free\n")
+        self.take()
+
+    def test_busy_when_the_phone_does_not_answer(self):
+        pathlib.Path(str(self.log) + ".fail").touch()
+        self.serve()
+        self.assertIn("Device is not connected", self.lane("take", code=75))
+
     def test_another_phone_or_a_build_is_not_a_user(self):
         self.process(1, "pymobiledevice3", "syslog", "live", "--udid", "00000000-0000000000000BBB")
         self.process(2, "xtool", "dev", "build")
@@ -153,6 +170,14 @@ class Lane(unittest.TestCase):
         self.assertIn("--env RIG=1", self.asked())
         self.lane("release")
         self.until(lambda: "dvt kill 77" in self.asked())
+
+    def test_the_open_app_is_closed_before_an_install(self):
+        self.serve()
+        self.take()
+        self.lane("run", str(self.t / "app"))
+        asked = self.asked()
+        self.assertIn("dvt kill 77", asked)
+        self.assertLess(asked.index("dvt kill 77"), asked.index("xtool install"))
 
     def test_only_your_own_apps(self):
         app = self.t / "Bad.app"

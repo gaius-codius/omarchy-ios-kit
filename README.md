@@ -657,6 +657,9 @@ What the gate keeps to:
 - **Not while you use it.** While `ios-run`, `pymobiledevice3` or an `xtool install` of yours
   is on that phone, a run is told busy, with where it runs. It looks only when a run takes the
   phone, so check `ios-phone-lane status` before you start a session of your own.
+- **Not while an app has a call or the microphone open.** iOS then refuses every tap, so a run
+  is told busy. Close such an app before you let the phone go. `ios-phone-lane status` and
+  `take` try this on the phone itself, so each takes some seconds.
 - **Your apps only.** It installs an app only when its bundle id starts with `BUNDLE_PREFIX`.
 
 This guards against a run's mistake. It is not a wall: a run's sandbox may reach the phone over

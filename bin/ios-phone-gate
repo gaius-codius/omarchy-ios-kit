@@ -144,7 +144,25 @@ class Gate:
                 raise Refused(f"busy: in use by {who}", BUSY)
             self.hold = {"token": secrets.token_hex(16), "label": label[:80] or "a run", "conn": conn,
                          "since": time.strftime("%H:%M"), "used": time.monotonic(), "bundle": "", "look": ""}
-            return self.hold
+            hold = self.hold
+        why = self.untouchable()
+        if why:
+            with self.lock:
+                self.hold = None
+            raise Refused(f"busy: {why}", BUSY)
+        return hold
+
+    def untouchable(self):
+        """Why the phone takes no touch now, "" when it does. An app that has the microphone
+        open blocks every tap, whoever left it running."""
+        try:
+            with self.phone:
+                self.ax("ready")
+        except Refused as e:
+            if "VoIP call" in str(e):
+                return "an app on the phone has a call or the microphone open, which blocks taps; close that app"
+            return str(e)
+        return ""
 
     def end(self, hold):
         """The holder let go, ended or went idle: close its app, put the look back."""
@@ -175,6 +193,11 @@ class Gate:
             h["used"] = time.monotonic()
             return h
 
+    def installed(self, bundle):
+        """The ids bundle has on the phone: xtool may prefix it, XTL-<team>.<id>."""
+        return [i for i in json.loads(run([PMD3, "apps", "list", "--udid", UDID]))
+                if i == bundle or re.fullmatch(r"XTL-\w+\." + re.escape(bundle), i)]
+
     # --- the verbs, each (hold, args, body) -> text or bytes
     def install(self, h, args, body):
         with tempfile.TemporaryDirectory(prefix="ios-phone-") as d:
@@ -194,10 +217,11 @@ class Gate:
                 raise Refused(f"the app has no readable Info.plist: {e}")
             if not PREFIX or not bundle.startswith(PREFIX + "."):
                 raise Refused(f"{bundle} isn't one of yours (BUNDLE_PREFIX is {PREFIX or 'not set'})")
+            # An install over the open app never ends.
+            for i in self.installed(bundle):
+                self.close(i)
             run([XTOOL, "install", "--udid", UDID, app], 300)
-        # xtool may prefix the id it installs: XTL-<team>.<id>.
-        ids = [i for i in json.loads(run([PMD3, "apps", "list", "--udid", UDID]))
-               if i == bundle or re.fullmatch(r"XTL-\w+\." + re.escape(bundle), i)]
+        ids = self.installed(bundle)
         if len(ids) != 1:
             raise Refused(f"{bundle} is on the phone {len(ids)} times after the install")
         h["bundle"] = ids[0]
@@ -296,7 +320,9 @@ class Gate:
                 if verb == "status":
                     h = self.hold
                     who = "" if h else other_user()
-                    answer(True, f"held by {h['label']} since {h['since']}" if h else f"in use by {who}" if who else "free")
+                    why = "" if h or who else self.untouchable()
+                    answer(True, f"held by {h['label']} since {h['since']}" if h else f"in use by {who}" if who
+                           else f"busy: {why}" if why else "free")
                     return
                 if verb not in self.VERBS:
                     raise Refused(f"unknown verb: {verb}", 2)
